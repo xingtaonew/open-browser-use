@@ -303,6 +303,7 @@ class BrowserBackend {
     this.attachedTabs = new Set();
     this.activeTabsBySession = new Map();
     this.cursorByTabId = new Map();
+    this.inputMoves = new Map();
     this.downloadFilenamesById = new Map();
     this.downloadUrlsById = new Map();
     this.downloadsById = new Map();
@@ -314,9 +315,14 @@ class BrowserBackend {
     this.nextCursorMoveSequence = 1;
     chrome.debugger.onDetach.addListener((source) => {
       if (typeof source.tabId === "number") {
+        this.#cancelInputMove(source.tabId);
         this.attachedTabs.delete(source.tabId);
       }
     });
+    chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+      if (change.status === "loading") this.#cancelInputMove(tabId);
+    });
+    chrome.tabs?.onRemoved?.addListener((tabId) => this.#cancelInputMove(tabId));
   }
 
   ping() {
@@ -339,6 +345,7 @@ class BrowserBackend {
       },
       metadata: {
         extensionId: chrome.runtime.id,
+        cursorInput: true,
         extensionInstanceId,
         nativeHostName: NATIVE_HOST_NAME
       }
@@ -648,6 +655,21 @@ class BrowserBackend {
     if (!Number.isFinite(params.x) || !Number.isFinite(params.y)) {
       throw new Error("moveMouse requires finite x and y");
     }
+    // Pressed drag points already carry their own button-aware CDP events.
+    const syncInput = params.syncInput !== false && params.waitForArrival !== false;
+    if (this.inputMoves.has(tabId)) throw new Error("Cursor movement already in progress");
+    if (syncInput) {
+      const moveSequence = this.nextCursorMoveSequence++;
+      const move = { moveSequence, cancel: null };
+      this.inputMoves.set(tabId, move);
+      try {
+        return await withTimeout(DEFAULT_CDP_TIMEOUT_MS, () =>
+          this.#moveWithInput(params, tabId, move)
+        );
+      } finally {
+        if (this.inputMoves.get(tabId) === move) this.#cancelInputMove(tabId);
+      }
+    }
     const cursorReady = await this.ensureCursorContentScript(session.sessionId, tabId);
     if (!cursorReady) {
       throw new Error(`Cannot inject cursor content script into tab ${tabId}`);
@@ -679,6 +701,89 @@ class BrowserBackend {
     } catch (error) {
       arrivalWaiter?.cancel();
       throw error;
+    }
+  }
+
+  #cancelInputMove(tabId) {
+    const move = this.inputMoves.get(tabId);
+    this.inputMoves.delete(tabId);
+    move?.cancel?.();
+  }
+
+  async #moveWithInput(params, tabId, move) {
+    const { moveSequence } = move;
+    const { session_id: sessionId, turn_id: turnId, x, y, modifiers = 0 } = params;
+    if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) {
+      throw new Error("Invalid cursor modifiers");
+    }
+    const check = () => {
+      if (this.inputMoves.get(tabId) !== move || !this.attachedTabs.has(tabId)) {
+        throw new Error("Cursor movement interrupted");
+      }
+    };
+    await this.attach(params);
+    check();
+    if (!(await this.ensureCursorContentScript(sessionId, tabId))) {
+      throw new Error("Cannot inject cursor script into tab " + tabId);
+    }
+    check();
+    const port = chrome.tabs.connect(tabId, { frameId: 0, name: "OPEN_BROWSER_USE_CURSOR_FRAMES" });
+    try {
+      const result = await new Promise((resolve, reject) => {
+        let finished = false;
+        let pending = false;
+        let samples = 0;
+        let frames = 0;
+
+        const fail = (error) => {
+          if (finished) return;
+          finished = true;
+          reject(error);
+        };
+        move.cancel = () => fail(new Error("Cursor movement interrupted"));
+        port.onDisconnect.addListener(() => {
+          fail(new Error(chrome.runtime.lastError?.message ?? "Cursor channel disconnected"));
+        });
+        port.onMessage.addListener(async (sample) => {
+          if (finished) return;
+          try {
+            check();
+            if (pending || !sample?.ok || sample.moveSequence !== moveSequence ||
+                !Number.isSafeInteger(sample.sampleIndex) || sample.sampleIndex <= samples ||
+                typeof sample.arrived !== "boolean" || !Number.isFinite(sample.x) || !Number.isFinite(sample.y)) {
+              throw new Error(sample?.error || "Invalid cursor frame");
+            }
+            if (sample.arrived && Math.hypot(sample.x - x, sample.y - y) > 0.001) {
+              throw new Error("Cursor did not reach its target");
+            }
+            pending = true;
+            samples = sample.sampleIndex;
+            await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+              type: "mouseMoved", x: sample.x, y: sample.y, button: "none", buttons: 0, modifiers
+            });
+            if (finished) return;
+            check();
+            frames++;
+            pending = false;
+            if (sample.arrived) {
+              finished = true;
+              resolve({ inputDispatched: true, frames, samples, skipped: samples - frames });
+            } else {
+              port.postMessage({ confirmed: samples });
+            }
+          } catch (error) {
+            fail(error);
+          }
+        });
+        port.postMessage({ type: "OPEN_BROWSER_USE_CURSOR", sessionId, turnId,
+          moveSequence, visible: true, x, y });
+      });
+      check();
+      this.cursorByTabId.set(tabId, { moveSequence, visible: true, x, y });
+      return result;
+    } finally {
+      move.cancel = null;
+      port.disconnect();
     }
   }
 
@@ -1247,6 +1352,7 @@ class BrowserBackend {
   }
 
   async detachTab(tabId) {
+    this.#cancelInputMove(tabId);
     try {
       await chrome.debugger.detach({ tabId });
     } finally {

@@ -22,23 +22,55 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "OPEN_BROWSER_USE_CURSOR") {
-    latestState = {
-      cursor: {
-        moveSequence: message.moveSequence,
-        visible: message.visible !== false,
-        x: Number(message.x) || 0,
-        y: Number(message.y) || 0
-      },
-      isVisible: true,
-      sessionId: typeof message.sessionId === "string" ? message.sessionId : latestState.sessionId,
-      turnId: typeof message.turnId === "string" ? message.turnId : latestState.turnId
-    };
-    renderState(latestState);
+    startMove(message);
     sendResponse({ ok: true });
     return true;
   }
   return false;
 });
+
+// The worker opens a dedicated channel to this document for one move.
+// The animation clock continues while the browser processes a move.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "OPEN_BROWSER_USE_CURSOR_FRAMES") return;
+  const publish = (frame) => {
+    try {
+      port.postMessage(frame);
+    } catch {
+      cursorRenderer?.cancelStream(publish);
+    }
+  };
+  const start = (message) => {
+    port.onMessage.removeListener(start);
+    const { width, height } = readViewportSize();
+    if (message?.type !== "OPEN_BROWSER_USE_CURSOR" || !Number.isInteger(message.moveSequence) ||
+        !(message.x >= 0 && message.x < width && message.y >= 0 && message.y < height)) {
+      publish({ ok: false, error: "Invalid cursor target or outside viewport" });
+      return;
+    }
+    port.onMessage.addListener((ack) => {
+      cursorRenderer?.confirmFrame(publish, ack?.confirmed);
+    });
+    startMove(message, publish);
+  };
+  port.onDisconnect.addListener(() => cursorRenderer?.cancelStream(publish));
+  port.onMessage.addListener(start);
+});
+
+function startMove(message, publish = null) {
+  latestState = {
+    cursor: {
+      moveSequence: message.moveSequence,
+      visible: message.visible !== false,
+      x: Number(message.x) || 0,
+      y: Number(message.y) || 0
+    },
+    isVisible: true,
+    sessionId: typeof message.sessionId === "string" ? message.sessionId : latestState.sessionId,
+    turnId: typeof message.turnId === "string" ? message.turnId : latestState.turnId
+  };
+  renderState(latestState, publish);
+}
 
 function ensureCursorRenderer() {
   if (cursorRenderer) {
@@ -58,7 +90,7 @@ function ensureCursorRenderer() {
   return cursorRenderer;
 }
 
-function renderState(state) {
+function renderState(state, sample = null) {
   const renderer = ensureCursorRenderer();
   const cursor = normalizeCursor(state.cursor);
   const viewportSize = readViewportSize();
@@ -66,7 +98,8 @@ function renderState(state) {
     cursor,
     isVisible: state.isVisible === true && cursor?.visible !== false,
     turnKey: typeof state.sessionId === "string" ? `${state.sessionId}:${state.turnId ?? ""}` : null,
-    viewportSize
+    viewportSize,
+    sample
   });
 }
 
@@ -130,10 +163,11 @@ function notifyCursorArrived(moveSequence) {
 }
 
 function refreshCursorState() {
+  const initial = latestState;
   chrome.runtime
     .sendMessage({ type: "GET_OPEN_BROWSER_USE_CURSOR_STATE" })
     .then((response) => {
-      if (response?.ok) {
+      if (response?.ok && latestState === initial) {
         latestState = normalizeState(response.state);
         renderState(latestState);
       }
@@ -141,8 +175,15 @@ function refreshCursorState() {
     .catch(() => {});
 }
 
-window.addEventListener("resize", () => renderState(latestState));
-window.visualViewport?.addEventListener("resize", () => renderState(latestState));
+function resizeCursor() {
+  // Attaching Chrome's debugger can resize the viewport twice on the first move.
+  const { width, height } = readViewportSize();
+  const target = latestState.cursor;
+  if (cursorRenderer?.streaming && target && target.x < width && target.y < height) return;
+  renderState(latestState);
+}
+window.addEventListener("resize", resizeCursor);
+window.visualViewport?.addEventListener("resize", resizeCursor);
 refreshCursorState();
 
 const BASE_ROTATION = -44;
@@ -198,6 +239,39 @@ function createCursorRenderer(root, { assetUrl, onArrived }) {
   let appearedTurnKey = null;
   let forceFirstFrame = false;
   let destroyed = false;
+  let stream = null;
+  let sampleIndex = 0;
+  let inFlight = null;
+  let staged = null;
+  function interruptStream() {
+    const publish = stream;
+    stream = null;
+    publish?.({ ok: false, error: "Cursor movement interrupted" });
+  }
+  function flushFrame() {
+    if (!stream || inFlight != null || staged == null) return;
+    const { arrived } = staged;
+    staged = null;
+    applyCursorTransform(parts.cursor, model);
+    const publish = stream;
+    inFlight = sampleIndex;
+    if (arrived) stream = null;
+    publish({ ok: true, moveSequence: activeMoveSequence, arrived, sampleIndex,
+      x: round(model.point.x), y: round(model.point.y) });
+  }
+  function presentFrame(arrived) {
+    if (!stream) {
+      applyCursorTransform(parts.cursor, model);
+      if (arrived) reportArrival();
+      return;
+    }
+    // Keep at most one newer pose. Never overwrite a waiting endpoint with
+    // an idle frame. A delayed confirmation does not add another frame wait.
+    if (staged?.arrived) return;
+    sampleIndex++;
+    staged = { arrived };
+    flushFrame();
+  }
 
   const reportArrival = () => {
     if (
@@ -227,10 +301,7 @@ function createCursorRenderer(root, { assetUrl, onArrived }) {
       forceFirstFrame = false;
       previousTimestamp = timestamp;
       const arrived = stepCursor(current, deltaSeconds, timestamp);
-      applyCursorTransform(parts.cursor, current);
-      if (arrived) {
-        reportArrival();
-      }
+      presentFrame(arrived);
       if (isCursorAnimating(current)) {
         requestFrame();
       }
@@ -238,7 +309,19 @@ function createCursorRenderer(root, { assetUrl, onArrived }) {
   };
 
   return {
+    get streaming() { return stream != null; },
+    confirmFrame(publish, index) {
+      if (stream !== publish || inFlight == null || index !== inFlight) return;
+      inFlight = null;
+      flushFrame();
+    },
+    cancelStream: (publish) => {
+      if (stream !== publish) return;
+      stream = null;
+      snapCursor(model, model.point);
+    },
     destroy: () => {
+      interruptStream();
       destroyed = true;
       if (frameId != null) {
         cancelCursorFrame(frameId);
@@ -247,6 +330,11 @@ function createCursorRenderer(root, { assetUrl, onArrived }) {
       parts.layer.remove();
     },
     setState: (state) => {
+      interruptStream();
+      stream = state.sample ?? null;
+      sampleIndex = 0;
+      inFlight = null;
+      staged = null;
       const turnKey = state.turnKey ?? "";
       const hasCursor = state.cursor != null;
       const point = normalizePoint({
@@ -295,8 +383,7 @@ function createCursorRenderer(root, { assetUrl, onArrived }) {
           model.stretchSpring.value = 1;
           model.stretchSpring.velocity = 0;
         }
-        applyCursorTransform(parts.cursor, model);
-        reportArrival();
+        presentFrame(true);
         requestFrame();
         return;
       }
