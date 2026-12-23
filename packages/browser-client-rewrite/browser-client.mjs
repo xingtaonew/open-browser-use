@@ -715,11 +715,19 @@ class BrowserUser {
 }
 
 class UiBridge {
-  constructor(api) {
+  constructor(api, browserInfo) {
     this.api = api;
+    this.cursorInput = browserInfo?.type === "extension" && browserInfo.metadata?.cursorInput === true;
   }
 
   async moveMouse(tabId, x, y, options = {}) {
+    if (this.cursorInput && options.waitForArrival !== false) {
+      const result = await this.api.moveMouse({
+        tabId, x, y, syncInput: true, modifiers: options.modifiers ?? 0,
+      });
+      if (!result?.inputDispatched) throw new Error("Cursor input was not confirmed");
+      return true;
+    }
     try {
       const move = this.api.moveMouse({
         tabId,
@@ -731,7 +739,7 @@ class UiBridge {
         move.catch(() => {});
         return;
       }
-      await move;
+      return (await move)?.inputDispatched === true;
     } catch {}
   }
 }
@@ -750,7 +758,8 @@ class CuaController {
   }
 
   async dispatchMouseMove(tabId, point, modifiers) {
-    await this.ui.moveMouse(tabId, point.x, point.y);
+    if (this.ui.cursorInput) await this.cdp.ensureAttachedTab(tabId);
+    if (await this.ui.moveMouse(tabId, point.x, point.y, { modifiers })) return;
     await this.cdp.call(tabId, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: point.x,
@@ -764,7 +773,8 @@ class CuaController {
   async clickPoint({ tabId, point, button = "left", clickCount, modifiers, timeoutMs: rawTimeout }) {
     const id = positiveInteger(tabId);
     const boundedTimeout = timeoutMs({ timeout_ms: rawTimeout });
-    await this.ui.moveMouse(id, point.x, point.y);
+    if (this.ui.cursorInput) await this.cdp.ensureAttachedTab(id);
+    await this.ui.moveMouse(id, point.x, point.y, { modifiers });
     const navigation = this.cdp.waitForPageLoadEvent(id, { timeoutMs: boundedTimeout });
     const ignoredNavigation = navigation.catch(() => {});
     try {
@@ -1871,7 +1881,7 @@ class BrowserContext {
     this.isIabBackend = browserInfo?.type === "iab";
     this.cdp = new CdpClient(api);
     this.browserUser = new BrowserUser(api, browserInfo);
-    this.ui = new UiBridge(api);
+    this.ui = new UiBridge(api, browserInfo);
     this.cua = new CuaController(this.cdp, this.ui);
     this.domCua = new DomCuaController(this.cdp, this.cua);
     this.dev = new DevLogs(this.cdp);
@@ -2722,6 +2732,8 @@ export const __browserClientInternals = {
   BrowserApi,
   BrowserUseAgent,
   CdpClient,
+  CuaController,
+  UiBridge,
   NativePipeTransport,
   commandHandlers,
   decodeFrames,
