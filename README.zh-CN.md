@@ -1,6 +1,6 @@
 # Open Browser Use
 
-本地 1.1.0 版本已加入 [Chrome 光标输入同步](docs/cursor-input.md)。常规 `moveMouse` 会在页面上触发悬停，拖动沿用原有路径。
+本地 1.1.0 版本仅在窗口内选中且可见的标签页启用 [Chrome 光标输入同步](docs/cursor-input.md)。后台点击沿用原有动画和等待方式，拖动保留按键状态。
 
 [![English](https://img.shields.io/badge/English-Click-yellow)](./README.md)
 [![简体中文](https://img.shields.io/badge/简体中文-点击查看-orange)](./README.zh-CN.md)

@@ -323,6 +323,11 @@ class BrowserBackend {
       if (change.status === "loading") this.#cancelInputMove(tabId);
     });
     chrome.tabs?.onRemoved?.addListener((tabId) => this.#cancelInputMove(tabId));
+    chrome.tabs?.onActivated?.addListener(({ tabId, windowId }) => {
+      for (const [id, move] of this.inputMoves) {
+        if (move.windowId === windowId && id !== tabId) this.#cancelInputMove(id);
+      }
+    });
   }
 
   ping() {
@@ -649,33 +654,47 @@ class BrowserBackend {
   }
 
   async moveMouse(params) {
-    const session = await this.requireSession(params);
-    await this.requireSessionTab(params, "moveMouse");
-    const tabId = requireTabId(params, "moveMouse");
+    // Use Chrome's selection within this window, not the session's logical active tab.
+    const tab = await this.requireSessionTab(params, "moveMouse");
+    const tabId = tab.id;
     if (!Number.isFinite(params.x) || !Number.isFinite(params.y)) {
       throw new Error("moveMouse requires finite x and y");
     }
     // Pressed drag points already carry their own button-aware CDP events.
     const syncInput = params.syncInput !== false && params.waitForArrival !== false;
     if (this.inputMoves.has(tabId)) throw new Error("Cursor movement already in progress");
-    if (syncInput) {
-      const moveSequence = this.nextCursorMoveSequence++;
-      const move = { moveSequence, cancel: null };
-      this.inputMoves.set(tabId, move);
-      try {
-        return await withTimeout(DEFAULT_CDP_TIMEOUT_MS, () =>
-          this.#moveWithInput(params, tabId, move)
-        );
-      } finally {
-        if (this.inputMoves.get(tabId) === move) this.#cancelInputMove(tabId);
+    if (!syncInput) return this.#moveOverlay(params, tabId);
+    if (tab.active === false) return this.#moveBackground(params, tabId);
+    if (tab.active !== true) throw new Error("Unknown cursor tab state");
+
+    const moveSequence = this.nextCursorMoveSequence++;
+    const move = { moveSequence, windowId: tab.windowId, cancel: null };
+    this.inputMoves.set(tabId, move);
+    try {
+      return await withTimeout(DEFAULT_CDP_TIMEOUT_MS, () =>
+        this.#moveWithInput(params, tabId, move)
+      );
+    } finally {
+      if (this.inputMoves.get(tabId) === move) this.#cancelInputMove(tabId);
+    }
+  }
+
+  async #moveBackground(params, tabId, moveSequence) {
+    const overlay = this.#moveOverlay(params, tabId, moveSequence);
+    if (params.syncInput !== true) return overlay;
+    // The original client treats overlay errors as best effort. Only the
+    // sync-aware client needs to distinguish this case from a missing receipt.
+    await overlay.catch(() => {});
+    return { inputDispatched: false, displayOnly: "background" };
+  }
+
+  async #moveOverlay(params, tabId, moveSequence) {
+    if (moveSequence === undefined) {
+      if (!(await this.ensureCursorContentScript(params.session_id, tabId))) {
+        throw new Error(`Cannot inject cursor content script into tab ${tabId}`);
       }
+      moveSequence = this.nextCursorMoveSequence++;
     }
-    const cursorReady = await this.ensureCursorContentScript(session.sessionId, tabId);
-    if (!cursorReady) {
-      throw new Error(`Cannot inject cursor content script into tab ${tabId}`);
-    }
-    const moveSequence = this.nextCursorMoveSequence;
-    this.nextCursorMoveSequence += 1;
     const cursor = {
       moveSequence,
       visible: true,
@@ -713,6 +732,11 @@ class BrowserBackend {
   async #moveWithInput(params, tabId, move) {
     const { moveSequence } = move;
     const { session_id: sessionId, turn_id: turnId, x, y, modifiers = 0 } = params;
+    const cursor = await this.ensureCursorContentScript(sessionId, tabId, true);
+    if (this.inputMoves.get(tabId) !== move) throw new Error("Cursor movement interrupted");
+    if (!cursor) throw new Error("Cannot inject cursor script into tab " + tabId);
+    if (cursor.hidden === true) return this.#moveBackground(params, tabId, moveSequence);
+    if (cursor.hidden !== false) throw new Error("Unknown cursor document visibility");
     if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) {
       throw new Error("Invalid cursor modifiers");
     }
@@ -722,10 +746,6 @@ class BrowserBackend {
       }
     };
     await this.attach(params);
-    check();
-    if (!(await this.ensureCursorContentScript(sessionId, tabId))) {
-      throw new Error("Cannot inject cursor script into tab " + tabId);
-    }
     check();
     const port = chrome.tabs.connect(tabId, { frameId: 0, name: "OPEN_BROWSER_USE_CURSOR_FRAMES" });
     try {
@@ -1250,9 +1270,11 @@ class BrowserBackend {
     const session = await this.requireSession(params);
     const tabId = requireTabId(params, command);
     const tabs = await this.getSessionTabs(session.sessionId);
-    if (!tabs.some((tab) => tab.id === tabId)) {
+    const tab = tabs.find((tab) => tab.id === tabId);
+    if (!tab) {
       throw new Error(`Tab ${tabId} is not part of browser session ${session.sessionId}`);
     }
+    return tab;
   }
 
   async withLogicalActive(sessionId, tabs) {
@@ -1366,19 +1388,20 @@ class BrowserBackend {
     }
   }
 
-  async ensureCursorContentScript(sessionId, tabId) {
+  async ensureCursorContentScript(sessionId, tabId, readVisibility = false) {
+    const ping = () => chrome.tabs.sendMessage(tabId, { type: "OPEN_BROWSER_USE_PING" }, { frameId: 0 });
     try {
-      const response = await chrome.tabs.sendMessage(tabId, { type: "OPEN_BROWSER_USE_PING" });
-      if (response?.ok) {
-        return true;
-      }
+      const response = await ping();
+      if (response?.ok) return response;
     } catch {}
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["content-cursor.js"]
       });
-      return true;
+      if (!readVisibility) return true;
+      const response = await ping();
+      return response?.ok ? response : false;
     } catch {
       return false;
     }

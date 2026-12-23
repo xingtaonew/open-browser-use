@@ -10,16 +10,23 @@ const info = { type: "extension", metadata: { cursorInput: true } };
 function setup(sample, acknowledge = () => {}) {
   const sent = [];
   const listeners = {};
+  const tab = {id:7, groupId:3, windowId:10, active:true, url:"http://127.0.0.1/"};
+  const page = {hidden:false, overlays:[]};
   const chrome = {
     runtime: {},
     storage: {local: { get: async () => ({}) }},
     tabs: {
       onUpdated: {addListener(fn) { listeners.update = fn; }},
-      query: async () => [{id: 7, groupId: 3, url:"http://127.0.0.1/"}],
+      onActivated: {addListener(fn) { listeners.activate = fn; }},
+      query: async () => [tab],
       async sendMessage(tab, message) {
         assert.equal(tab, 7);
         assert.ok(["OPEN_BROWSER_USE_PING","OPEN_BROWSER_USE_CURSOR"].includes(message.type));
-        return {ok:true};
+        if (message.type === "OPEN_BROWSER_USE_CURSOR") {
+          page.overlays.push({...message});
+          if (page.fail) throw new Error("Overlay unavailable");
+        }
+        return {ok:true, hidden:page.hidden};
       },
       connect(tab, options) {
         assert.equal(tab,7);
@@ -59,8 +66,48 @@ function setup(sample, acknowledge = () => {}) {
     {chrome, setTimeout, clearTimeout});
   const backend = new Backend();
   backend.store.getSession=async ()=>({chromeGroupId:3});
-  return {backend, sent, listeners};
+  return {backend, sent, listeners, tab, page};
 }
+
+test("background tabs keep the original overlay, arrival wait and SDK result", async () => {
+  for (const active of [false, true]) {
+    const {backend, sent, tab, page} = setup();
+    backend.activeTabsBySession.set("lab", 7);
+    tab.active = active;
+    page.hidden = active; // Also cover a selected tab with a hidden document.
+    for (const syncInput of [undefined, true]) {
+      const move = backend.moveMouse({...params, syncInput});
+      await new Promise(resolve => setImmediate(resolve));
+      const message = page.overlays.at(-1);
+      assert.deepEqual(message, {type:"OPEN_BROWSER_USE_CURSOR",sessionId:"lab",turnId:"one",
+        moveSequence:message.moveSequence,x:300,y:200,visible:true});
+      assert.equal(backend.cursorArrivalWaitersByKey.size, 1);
+      assert.equal(backend.notifyCursorArrived(message), true);
+      const result = await move;
+      if (syncInput) assert.deepEqual({...result}, {inputDispatched:false,displayOnly:"background"});
+      else assert.equal(result, undefined);
+    }
+    await backend.moveMouse({...params, waitForArrival:false});
+    assert.equal(page.overlays.length, 3);
+    assert.equal(backend.cursorArrivalWaitersByKey.size, 0);
+    assert.equal(backend.attachedTabs.size, 0);
+    assert.deepEqual(sent, []);
+  }
+});
+test("only known background overlays are best effort for the paired client", async () => {
+  const {backend, tab, page} = setup();
+  const paired = {...params, syncInput:true};
+  tab.active = undefined;
+  await assert.rejects(backend.moveMouse(paired), /tab state/);
+  tab.active = true;
+  page.hidden = undefined;
+  await assert.rejects(backend.moveMouse(paired), /visibility/);
+  tab.active = false;
+  page.fail = true;
+  await assert.rejects(backend.moveMouse(params), /unavailable/);
+  assert.equal((await backend.moveMouse(paired)).displayOnly, "background");
+  assert.equal(backend.cursorArrivalWaitersByKey.size, 0);
+});
 
 test("each response supplies exactly one ordered button-free move including the endpoint",async()=>{
   const {backend,sent}=setup((index,existing)=>{
@@ -160,7 +207,7 @@ test("reject bad scope, stale replies, bad data and wrong endpoint",async()=>{
     assert.equal(backend.inputMoves.size,0);
   }
 });
-for(const stop of ["navigation","detach"]){
+for(const stop of ["navigation","detach","activation"]){
   test(stop+" invalidates an outstanding sample before it can be sent", async()=>{
     const pending=Promise.withResolvers(), started=Promise.withResolvers();
     const {backend,sent,listeners}=setup(()=>{started.resolve();return pending.promise});
@@ -168,12 +215,20 @@ for(const stop of ["navigation","detach"]){
     await started.promise;
     await assert.rejects(backend.moveMouse(params),/in progress/);
     if(stop==="navigation") listeners.update(7,{status:"loading"});
+    else if(stop==="activation") listeners.activate({windowId:10,tabId:8});
     else listeners.detach({tabId:7});
     pending.resolve({arrived:true,x:300,y:200});
     await assert.rejects(move,/interrupted/);
     assert.equal(sent.length,0);
   });
 }
+test("switching a different window leaves the original move running", async () => {
+  const {backend,listeners} = setup(() => {
+    listeners.activate({windowId:11,tabId:8});
+    return {x:300,y:200,arrived:true};
+  });
+  assert.equal((await backend.moveMouse(params)).inputDispatched, true);
+});
 function controller(moveMouse, metadata=info){
   const events=[];
   const cdp={ensureAttachedTab:async()=>{},call:async (_id,_name,event)=>events.push(event),waitForPageLoadEvent:async()=>{}};
@@ -186,11 +241,25 @@ test("synchronized hover avoids a second endpoint; legacy backends get the ordin
     assert.equal(events.length,modern?0:1);
   }
 });
+test("background clicks and explicit moves match legacy CDP events", async () => {
+  const legacy=controller(async()=>undefined,{});
+  const background=controller(async()=>({inputDispatched:false,displayOnly:"background"}));
+  const point={x:23,y:24};
+  for (const {driver,events} of [legacy,background]) {
+    driver.cdp.ensureAttachedTab=async()=>assert.fail("unexpected attach before overlay");
+    await driver.clickPoint({tabId:7,point,clickCount:2,modifiers:8});
+    await driver.dispatchMouseMove(7,point,4);
+    assert.deepEqual(events.map(e=>e.type),["mousePressed","mouseReleased","mousePressed","mouseReleased","mouseMoved"]);
+  }
+  assert.deepEqual(background.events,legacy.events);
+});
 test("a failed sync prevents clicks, a confirmed sync preserves double clicks",async()=>{
   const command={tabId:7,point:{x:23,y:24},clickCount:2,modifiers:8};
-  const failed=controller(async()=>({}));
-  await assert.rejects(failed.driver.clickPoint(command),/not confirmed/);
-  assert.equal(failed.events.length,0);
+  for (const result of [undefined,{}, {inputDispatched:false}, {displayOnly:"background"}, {inputDispatched:1}]) {
+    const failed=controller(async()=>result);
+    await assert.rejects(failed.driver.clickPoint(command),/not confirmed/);
+    assert.equal(failed.events.length,0);
+  }
   const gate=Promise.withResolvers();
   const {events,driver}=controller(async p=>{assert.equal(p.modifiers,8);return gate.promise});
   const click=driver.clickPoint(command);

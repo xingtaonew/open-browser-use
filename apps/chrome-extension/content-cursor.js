@@ -12,7 +12,7 @@ let cursorRenderer = null;
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "OPEN_BROWSER_USE_PING") {
-    sendResponse({ ok: true });
+    sendResponse({ ok: true, hidden: document.hidden });
     return true;
   }
   if (message?.type === "OPEN_BROWSER_USE_CURSOR_STATE") {
@@ -33,6 +33,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // The animation clock continues while the browser processes a move.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "OPEN_BROWSER_USE_CURSOR_FRAMES") return;
+  const onVisibilityChange = () => {
+    if (!document.hidden) return;
+    cursorRenderer?.cancelStream(publish);
+    publish({ ok: false, error: "Cursor movement interrupted: document hidden" });
+  };
   const publish = (frame) => {
     try {
       port.postMessage(frame);
@@ -42,6 +47,7 @@ chrome.runtime.onConnect.addListener((port) => {
   };
   const start = (message) => {
     port.onMessage.removeListener(start);
+    if (document.hidden) return onVisibilityChange();
     const { width, height } = readViewportSize();
     if (message?.type !== "OPEN_BROWSER_USE_CURSOR" || !Number.isInteger(message.moveSequence) ||
         !(message.x >= 0 && message.x < width && message.y >= 0 && message.y < height)) {
@@ -53,7 +59,11 @@ chrome.runtime.onConnect.addListener((port) => {
     });
     startMove(message, publish);
   };
-  port.onDisconnect.addListener(() => cursorRenderer?.cancelStream(publish));
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  port.onDisconnect.addListener(() => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    cursorRenderer?.cancelStream(publish);
+  });
   port.onMessage.addListener(start);
 });
 

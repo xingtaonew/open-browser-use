@@ -9,7 +9,9 @@ import { join } from "node:path";
 
 const chrome = process.env.CHROME_FOR_TESTING;
 const syncInput = !process.argv.includes("--overlay-only");
-const args = process.argv.slice(2).filter(x => x !== "--overlay-only");
+const visibility = process.argv.includes("--visibility");
+const args = process.argv.slice(2).filter(x => !["--overlay-only", "--visibility"].includes(x));
+if (visibility && (!syncInput || args.length)) throw new Error("Use --visibility alone with the local fixture");
 if (!chrome) throw new Error("Set CHROME_FOR_TESTING to the Chrome for Testing executable");
 const root = await mkdtemp(join(tmpdir(), "obu-cursor-test-"));
 const staging = join(root, "extension");
@@ -36,9 +38,100 @@ function observe(targets) {
   }
   post("/targets",points);
 }
+// Observe both the browser command and its effect on the original document.
+// A delayed command can remain pending even if the hidden page sees no events.
+async function verifyVisibility(backend, params) {
+  const {tabId} = params;
+  const {windowId} = await chrome.tabs.get(tabId);
+  const cover = await chrome.tabs.create({windowId, url:"about:blank", active:false});
+  const read = async () => {
+    const [{result}] = await chrome.scripting.executeScript({target:{tabId}, func:() => {
+      const data = document.body.dataset;
+      if (data.moves === undefined) {
+        data.moves = "0";
+        data.clicks = "[]";
+        window.addEventListener("mousemove", e => {
+          if (e.isTrusted) data.moves = String(Number(data.moves)+1);
+        }, true);
+        window.addEventListener("click", e => {
+          if (e.isTrusted) data.clicks = JSON.stringify([...JSON.parse(data.clicks), [e.clientX,e.clientY]]);
+        }, true);
+      }
+      return {hidden:document.hidden, moves:Number(data.moves), clicks:JSON.parse(data.clicks)};
+    }});
+    return result;
+  };
+  const select = async id => {
+    await chrome.tabs.update(id, {active:true});
+    for (let i=0; i<100; i++) {
+      const state = await read();
+      if (state.hidden === (id === cover.id)) return state;
+      await new Promise(resolve => setTimeout(resolve,20));
+    }
+    throw new Error("Fixture visibility did not change");
+  };
+  const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+  let sent = 0, interrupt = false, switchPromise;
+  chrome.debugger.sendCommand = async (...args) => {
+    if (args[1] !== "Input.dispatchMouseEvent" || args[2].type !== "mouseMoved") return send(...args);
+    sent++;
+    const value = await send(...args);
+    // Switch after a real dispatch but before the backend receives its reply.
+    if (interrupt) {
+      interrupt = false;
+      switchPromise = select(cover.id);
+      await switchPromise;
+    }
+    return value;
+  };
+
+  const before = await select(cover.id);
+  const overlays = [];
+  const message = chrome.tabs.sendMessage.bind(chrome.tabs);
+  chrome.tabs.sendMessage = (id, body, ...rest) => {
+    if (id === tabId && body.type === "OPEN_BROWSER_USE_CURSOR") overlays.push([body.x, body.y]);
+    return message(id, body, ...rest);
+  };
+  let activations = 0;
+  const activated = info => { if (info.tabId === tabId) activations++; };
+  chrome.tabs.onActivated.addListener(activated);
+  const start = performance.now();
+  const legacy = await backend.moveMouse({...params, x:120, y:200});
+  const middle = performance.now();
+  const explicit = await backend.moveMouse({...params, x:240, y:330, syncInput:true});
+  const end = performance.now();
+  if (explicit?.displayOnly !== "background" || explicit.inputDispatched !== false) {
+    throw new Error("Missing background overlay result");
+  }
+  for (const type of ["mousePressed","mouseReleased"]) {
+    await backend.executeCdp({...params,target:{tabId},method:"Input.dispatchMouseEvent",
+      commandParams:{type,x:240,y:330,button:"left",clickCount:1,buttons:type==="mousePressed"?1:0}});
+  }
+  chrome.tabs.sendMessage = message;
+  const after = await read();
+  const coverActive = (await chrome.tabs.get(cover.id)).active;
+  chrome.tabs.onActivated.removeListener(activated);
+  const background = {legacyUndefined:legacy === undefined, explicit, overlays, sent, moves:after.moves-before.moves,
+    hidden:after.hidden, clicks:after.clicks, coverActive, activations, legacyMs:middle-start, explicitMs:end-middle};
+
+  const visible = await select(tabId);
+  const resumed = await backend.moveMouse({...params, x:890, y:510});
+  const resumedMoves = (await read()).moves-visible.moves;
+  interrupt = true;
+  let interrupted;
+  try {
+    await backend.moveMouse({...params, x:80, y:150});
+  } catch (e) {
+    interrupted = String(e);
+  }
+  if (!switchPromise) throw new Error("Foreground movement did not start");
+  await switchPromise;
+  return {background, resumed, resumedMoves, interrupted};
+}
+
 // This test runs inside a disposable extension worker. The ordinary extension
 // backend and content script are unmodified. Only native transport is stubbed.
-function runFixture(backend, origin, syncInput) {
+function runFixture(backend, origin, syncInput, verify) {
   const post=(path,body)=>fetch(origin+path,{method:"POST",body:JSON.stringify(body)});
   chrome.runtime.onInstalled.addListener(async () => {
     try {
@@ -64,7 +157,8 @@ function runFixture(backend, origin, syncInput) {
             commandParams:{type,x,y,button:"left",clickCount:1,buttons:type==="mousePressed"?1:0}});
         }
       }
-      await post("/done",{results, syncInput, browser:navigator.userAgent});
+      const visibility = verify ? await verify(backend, params) : undefined;
+      await post("/done",{results, syncInput, browser:navigator.userAgent, visibility});
     } catch(e) {
       await post("/error",{error:String(e),stack:e.stack});
     }
@@ -115,7 +209,8 @@ try {
   const source=await readFile(worker,"utf8");
   const stub=source.replace("new NativeTransport(NATIVE_HOST_NAME)", "{setMessageCallback(){}, sendMessage(){}}");
   assert.notEqual(stub,source);
-  await writeFile(worker,stub+"\n("+runFixture.toString()+")(backend,"+JSON.stringify(origin)+","+syncInput+");");
+  const verify = visibility ? verifyVisibility.toString() : "null";
+  await writeFile(worker,stub+"\n("+runFixture.toString()+")(backend,"+JSON.stringify(origin)+","+syncInput+","+verify+");");
   const manifest=JSON.parse(await readFile(join(staging,"manifest.json")));
   manifest.content_security_policy.extension_pages="script-src 'self'; object-src 'none'; connect-src 'self' "+origin+";";
   manifest.host_permissions=["http://127.0.0.1/*"];
@@ -150,6 +245,20 @@ try {
     assert.equal(moves.length,0);
   }
   if(requireBoard)assert.equal(report.events.events.filter(e=>e.hit).length,7);
+  if (visibility) {
+    console.log(JSON.stringify(report.done.visibility));
+    const {background, resumed, resumedMoves, interrupted} = report.done.visibility;
+    assert.equal(background.legacyUndefined, true);
+    assert.deepEqual(background.explicit, {inputDispatched:false, displayOnly:"background"});
+    assert.deepEqual(background.overlays, [[120,200],[240,330]]);
+    assert.equal(background.sent, 0);
+    assert.equal(background.moves, 0);
+    assert.deepEqual(background.clicks, [[240,330]]);
+    assert.ok(background.hidden && background.coverActive && !background.activations);
+    assert.ok(background.legacyMs < 3000 && background.explicitMs < 3000);
+    assert.ok(resumed.inputDispatched && resumed.frames > 1 && resumedMoves > 1);
+    assert.ok(interrupted && !/timeout|timed out/i.test(interrupted));
+  }
 } finally {
   clearTimeout(timer);
   server.close();server.closeAllConnections();

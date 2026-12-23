@@ -224,9 +224,11 @@ dot；hyphen 版本 `com.ifuryst.open-computer-use.extension` 会被
   so download notifications only fire while a browser session is active.
 - MV3 extension event forwarding：`chrome.debugger.onEvent` 转发为
   `onCDPEvent`，`chrome.downloads` 创建/变更转发为 `onDownloadChange`，
-  本地版 Chrome 的 `moveMouse` 默认由顶层内容脚本通过专用端口推送渲染坐标。
+  本地版 Chrome 的 `moveMouse` 只在窗口内选中且可见的标签页启用输入同步。
+  扩展从会话分组查询读取 Chrome 的 `tab.active`，并检查顶层文档的 `document.hidden`。
+  前台顶层内容脚本通过专用端口推送渲染坐标，切走时取消未完成的同步。
   原动画时钟与 CDP 输入并行，等待确认期间只保留最新姿态。只有最终坐标确认后
-  客户端才能按下鼠标。纯视觉模式继续使用原有的到达通知。
+  客户端才能按下鼠标。后台点击与纯视觉模式沿用原有到达通知，后台显式移动仍由客户端发送一次终点事件。
   见[光标输入同步与验证](cursor-input.md)。file chooser 通过 CDP `Page.setInterceptFileChooserDialog` 和
   `Page.fileChooserOpened` 事件截获，再使用 `DOM.setFileInputFiles` 写入
   本地文件路径。download wait/path 和 clipboard helpers 由 extension backend

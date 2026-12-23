@@ -1366,7 +1366,7 @@ func newMoveMouseCommand() *cobra.Command {
 	var wait bool
 	cmd := &cobra.Command{
 		Use:   "move-mouse",
-		Short: "Move the browser cursor (synchronized input on supported extensions when waiting)",
+		Short: "Move the browser cursor (synchronized input on visible, selected tabs of supported extensions when waiting)",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if tabID <= 0 {

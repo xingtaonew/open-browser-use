@@ -725,7 +725,10 @@ class UiBridge {
       const result = await this.api.moveMouse({
         tabId, x, y, syncInput: true, modifiers: options.modifiers ?? 0,
       });
-      if (!result?.inputDispatched) throw new Error("Cursor input was not confirmed");
+      // A background overlay follows the legacy click and explicit-move paths.
+      // Never infer it from a timeout or an absent confirmation.
+      if (result?.inputDispatched === false && result.displayOnly === "background") return false;
+      if (result?.inputDispatched !== true) throw new Error("Cursor input was not confirmed");
       return true;
     }
     try {
@@ -758,8 +761,11 @@ class CuaController {
   }
 
   async dispatchMouseMove(tabId, point, modifiers) {
-    if (this.ui.cursorInput) await this.cdp.ensureAttachedTab(tabId);
-    if (await this.ui.moveMouse(tabId, point.x, point.y, { modifiers })) return;
+    if (await this.ui.moveMouse(tabId, point.x, point.y, { modifiers })) {
+      // The extension attached for the stream. Track it for client cleanup.
+      if (this.ui.cursorInput) await this.cdp.ensureAttachedTab(tabId);
+      return;
+    }
     await this.cdp.call(tabId, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: point.x,
@@ -773,7 +779,6 @@ class CuaController {
   async clickPoint({ tabId, point, button = "left", clickCount, modifiers, timeoutMs: rawTimeout }) {
     const id = positiveInteger(tabId);
     const boundedTimeout = timeoutMs({ timeout_ms: rawTimeout });
-    if (this.ui.cursorInput) await this.cdp.ensureAttachedTab(id);
     await this.ui.moveMouse(id, point.x, point.y, { modifiers });
     const navigation = this.cdp.waitForPageLoadEvent(id, { timeoutMs: boundedTimeout });
     const ignoredNavigation = navigation.catch(() => {});
